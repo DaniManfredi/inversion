@@ -2107,7 +2107,7 @@ window.PFVault = (function(){
       <ul class="source-list">
         <li>Cripto → api.coingecko.com (principal)</li>
         <li>Cripto fallback → api.binance.com</li>
-        <li>Acciones USA → data912.com/live/usa_stocks</li>
+        <li>Acciones USA → data912.com/live/usa_stocks + usa_adrs (ADRs)</li>
         <li>CEDEARs ARS → data912.com/live/arg_cedears</li>
         <li>Acciones AR → data912.com/live/arg_stocks</li>
         <li>Dólar MEP → data912.com → fallback dolarapi.com → fallback criptoya.com</li>
@@ -2446,15 +2446,23 @@ async function refreshAllPrices(){
   setStatus('Actualizando cotizaciones…');
   setLive('actualizando');
   const prevCandidate = buildPrevPrices();
-  const [crypto, us, ced, ar] = await Promise.all([
+  const [crypto, usStocks, usAdrs, ced, ar] = await Promise.all([
     fetchCrypto(),
     fetchData912('/live/usa_stocks').then(buildPriceMap),
+    fetchData912('/live/usa_adrs').then(buildPriceMap),
     fetchData912('/live/arg_cedears').then(buildPriceMap),
     fetchData912('/live/arg_stocks').then(buildPriceMap)
   ]);
   const now = Date.now();
   if (crypto){ state.prices.crypto = { ...state.prices.crypto, ...crypto }; state.prices._tsBy.crypto = now; }
-  if (us){ state.prices.stocks_us = us; state.prices._tsBy.stocks_us = now; }
+  // data912 publica los ADRs (YPF, GGAL, PAM, TSM…) aparte de las acciones USA
+  const us = (usStocks || usAdrs) ? { ...usAdrs, ...usStocks } : null;
+  if (us){
+    const full = usStocks && usAdrs;
+    // si falla una de las dos listas, se conservan sus precios previos y la antigüedad anterior
+    state.prices.stocks_us = full ? us : { ...state.prices.stocks_us, ...us };
+    if (full || !state.prices._tsBy.stocks_us) state.prices._tsBy.stocks_us = now;
+  }
   if (ced){ state.prices.cedears = ced; state.prices._tsBy.cedears = now; }
   if (ar){ state.prices.stocks_ar = ar; state.prices._tsBy.stocks_ar = now; }
   const okBy = { crypto: !!crypto, stocks_us: !!us, cedears: !!ced, stocks_ar: !!ar };
@@ -2471,15 +2479,16 @@ async function refreshAllPrices(){
   save();
   const failed = [];
   if (!crypto) failed.push('cripto');
-  if (!us) failed.push('USA');
+  if (!usStocks) failed.push('USA');
+  if (!usAdrs) failed.push('ADRs');
   if (!ced) failed.push('CEDEARs');
   if (!ar) failed.push('AR stocks');
   if (failed.length === 0){
     setStatus(`Cotizaciones actualizadas · ${new Date().toLocaleString('es-AR')}`);
     setLive('en vivo');
   } else {
-    setStatus(`${failed.length === 4 ? 'Sin conexión' : 'Parcial'}. Falló: ${failed.join(', ')}. Esas fuentes quedan con el precio anterior (mirá la antigüedad en Precios).`, true);
-    setLive(failed.length === 4 ? 'sin datos' : 'parcial');
+    setStatus(`${failed.length === 5 ? 'Sin conexión' : 'Parcial'}. Falló: ${failed.join(', ')}. Esas fuentes quedan con el precio anterior (mirá la antigüedad en Precios).`, true);
+    setLive(failed.length === 5 ? 'sin datos' : 'parcial');
   }
   return failed;
 }

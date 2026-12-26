@@ -1940,7 +1940,7 @@ window.PFVault = (function(){
       <span class="count">Live feed</span>
     </div>
     <p style="color:var(--text-dim);font-size:14px; margin-bottom: 18px; max-width: 700px;">
-      Precios automáticos. Cripto: CoinGecko + Binance fallback. CEDEARs, acciones AR y USA: data912.com (delay ~2h, suficiente para tracking). Si algún precio no aparece, sobrescribilo manualmente abajo.
+      Precios automáticos. Cripto: CoinGecko + Binance fallback. CEDEARs, acciones AR y USA: data912.com (delay ~2h, suficiente para tracking). Las acciones USA que no estén ahí se buscan en Finnhub y Twelve Data con tus keys. Si algún precio no aparece, sobrescribilo manualmente abajo.
     </p>
     <div class="prices-actions">
       <button class="btn btn-ghost" id="btn-prices-refresh"><i class="ic ic-refresh" aria-hidden="true"></i>Refrescar todos</button>
@@ -2122,7 +2122,8 @@ window.PFVault = (function(){
         <li>Acciones USA → data912.com/live/usa_stocks + usa_adrs (ADRs)</li>
         <li>CEDEARs ARS → data912.com/live/arg_cedears</li>
         <li>Acciones AR → data912.com/live/arg_stocks</li>
-        <li>Dólar MEP → data912.com → fallback dolarapi.com → fallback criptoya.com</li>
+        <li>Acciones USA que falten → finnhub.io → fallback twelvedata.com</li>
+        <li>Dólar MEP → data912.com → fallback CEDEARs en pesos ÷ dólares (mercado cerrado) → dolarapi.com → criptoya.com</li>
         <li>Market cap → finnhub.io/api/v1/stock/profile2 (acciones AR vía su ADR)</li>
         <li>Beta calculada → api.twelvedata.com/time_series (semanal, 2 años, vs SPY)</li>
         <li>Beta informada → finnhub.io/api/v1/stock/metric</li>
@@ -2183,7 +2184,8 @@ const COINGECKO_IDS = {
   TRX:'tron', SHIB:'shiba-inu', UNI:'uniswap', ATOM:'cosmos', NEAR:'near',
   ARB:'arbitrum', OP:'optimism', PEPE:'pepe', BCH:'bitcoin-cash', XLM:'stellar',
   ALGO:'algorand', FIL:'filecoin', AAVE:'aave', SUI:'sui', INJ:'injective-protocol',
-  BUSD:'binance-usd', TUSD:'true-usd', FDUSD:'first-digital-usd'
+  BUSD:'binance-usd', TUSD:'true-usd', FDUSD:'first-digital-usd',
+  TAO:'bittensor', HBAR:'hedera-hashgraph', NEXO:'nexo', CPOOL:'clearpool'
 };
 // MATIC migró 1:1 a POL; Binance deslistó MATICUSDT
 const BINANCE_ALIAS = { MATIC: 'POL' };
@@ -2197,6 +2199,7 @@ let state = {
   prices: { crypto: {}, stocks_us: {}, cedears: {}, stocks_ar: {}, _ts: null, _tsBy: {} },
   prevPrices: null,  // { ts, crypto:{}, stocks_us:{}, cedears:{}, stocks_ar:{} } — solo tickers en holdings
   manualOverrides: {},
+  autoPx: {},               // activos que ya pasaron de valor manual a precio automático (se hace una sola vez por activo)
   currentReport: 'stable-vs-volatile',
   simPct: {},              // % por activo (key type:ticker)
   simGroup: {},            // % por grupo: crypto / equity / ar
@@ -2260,6 +2263,7 @@ function load(){
   ensureMcapState();
   ensureBetaState();
   migratePrices();
+  migrateHoldings();
 }
 // Migración: backups viejos sin timestamps por fuente
 function migratePrices(){
@@ -2271,6 +2275,25 @@ function migratePrices(){
       if (!state.prices._tsBy[g]) state.prices._tsBy[g] = state.prices._ts;
     });
   }
+}
+// Pesos cargados como cripto con valor fijo en USD: pasan a "ars cash", que se convierte con el MEP del día
+function migrateHoldings(){
+  if (!state.autoPx || typeof state.autoPx !== 'object') state.autoPx = {};
+  (state.holdings || []).forEach(h => {
+    if (h.type === 'CRYPTO' && h.ticker === 'ARS'){ h.type = 'ARS_CASH'; h.manualUsd = null; }
+  });
+}
+// Activos que antes no tenían fuente. La primera vez que llega su precio se borra el valor manual viejo;
+// si después se vuelve a cargar uno a mano, se respeta.
+const NEW_AUTO = { CRYPTO: ['TAO','HBAR','NEXO','CPOOL'], STOCK_US: ['KOID'] };
+function dropOldManual(type, fresh){
+  if (!fresh) return;
+  NEW_AUTO[type].forEach(t => {
+    const k = type + ':' + t;
+    if (state.autoPx[k] || !(fresh[t] > 0)) return;
+    state.holdings.forEach(h => { if (h.type === type && h.ticker === t) h.manualUsd = null; });
+    state.autoPx[k] = 1;
+  });
 }
 function ensureSimState(){
   if (!state.simPct || typeof state.simPct !== 'object') state.simPct = {};
@@ -2421,7 +2444,34 @@ function buildPriceMap(arr){
   });
   return map;
 }
-// MEP con cadena de fallbacks: data912 → DolarAPI → CriptoYa
+// Acciones USA que data912 no publica (ej: KOID): Finnhub y, si no la tiene, Twelve Data. Usa las keys ya guardadas.
+async function fetchMissingUs(map){
+  const miss = [...new Set(state.holdings.filter(h => h.type === 'STOCK_US' && !(map[h.ticker] > 0)).map(h => h.ticker))].slice(0, 8);
+  const fh = getFinnhubKey(), td = getTwelveKey(), out = {};
+  await Promise.all(miss.map(async t => {
+    let px = 0;
+    if (fh){
+      try { px = parseFloat((await fetchJson(`https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(t)}&token=${encodeURIComponent(fh)}`, 'Finnhub')).c); }
+      catch(e){ console.warn('Finnhub quote fail', t, e.message); }
+    }
+    if (!(px > 0) && td){
+      try { px = parseFloat((await fetchJson(`https://api.twelvedata.com/price?symbol=${encodeURIComponent(t)}&apikey=${encodeURIComponent(td)}`, 'Twelve Data')).price); }
+      catch(e){ console.warn('Twelve Data price fail', t, e.message); }
+    }
+    if (px > 0) out[t] = px;
+  }));
+  return out;
+}
+// MEP con cadena de fallbacks: data912 → CEDEARs en pesos/dólares → DolarAPI → CriptoYa
+// Con el mercado cerrado /live/mep viene vacío. Ahí el MEP sale de los CEDEARs líquidos: precio en pesos ÷ precio de su especie D.
+const MEP_PAIRS = ['SPY','AAPL','MSFT','NVDA','MELI','AMZN','QQQ','KO','GOOGL','TSLA','META'];
+async function fetchMEPCedears(){
+  const c = (cedReq && await cedReq) || state.prices.cedears || {};
+  const r = MEP_PAIRS.map(s => c[s] / c[s === 'GOOGL' ? 'GOGLD' : s + 'D']).filter(x => x > 0 && isFinite(x)).sort((a, b) => a - b);
+  if (r.length < 4) return null;
+  const m = r.length >> 1;
+  return r.length % 2 ? r[m] : (r[m - 1] + r[m]) / 2;
+}
 async function fetchMEPData912(){
   const data = await fetchData912('/live/mep');
   if (!data) return null;
@@ -2439,7 +2489,8 @@ async function fetchMEPDolarApi(){
   try {
     const j = await fetchJson('https://dolarapi.com/v1/dolares/bolsa', 'DolarAPI');
     const c = parseFloat(j.compra), v = parseFloat(j.venta);
-    if (!isNaN(c) && !isNaN(v)) return (c + v) / 2;
+    // fuera de horario la punta compradora y la vendedora se separan mucho y el promedio no sirve
+    if (c > 0 && v > 0) return Math.abs(v - c) / c <= 0.05 ? (c + v) / 2 : null;
     if (!isNaN(v)) return v;
     return null;
   } catch(e){ console.warn('DolarAPI fail', e); return null; }
@@ -2455,6 +2506,8 @@ async function fetchMEPCriptoYa(){
 async function fetchMEP(){
   let v = await fetchMEPData912();
   if (v) return { value: v, source: 'data912' };
+  v = await fetchMEPCedears();
+  if (v) return { value: v, source: 'cedears' };
   v = await fetchMEPDolarApi();
   if (v) return { value: v, source: 'dolarapi' };
   v = await fetchMEPCriptoYa();
@@ -2479,12 +2532,14 @@ function buildPrevPrices(){
   return prev;
 }
 
+let cedReq = null;  // último pedido de CEDEARs: también sirve para calcular el MEP
 function fetchPriceSources(){
+  cedReq = fetchData912('/live/arg_cedears').then(buildPriceMap);
   return [
     fetchCrypto(),
     fetchData912('/live/usa_stocks').then(buildPriceMap),
     fetchData912('/live/usa_adrs').then(buildPriceMap),
-    fetchData912('/live/arg_cedears').then(buildPriceMap),
+    cedReq,
     fetchData912('/live/arg_stocks').then(buildPriceMap)
   ];
 }
@@ -2507,11 +2562,19 @@ async function refreshAllPrices(){
   // data912 publica los ADRs (YPF, GGAL, PAM, TSM…) aparte de las acciones USA
   const us = (usStocks || usAdrs) ? { ...usAdrs, ...usStocks } : null;
   if (us){
+    const extra = await fetchMissingUs(us);
+    state.holdings.forEach(h => {
+      if (h.type !== 'STOCK_US' || us[h.ticker] > 0) return;
+      const p = extra[h.ticker] || state.prices.stocks_us[h.ticker];  // si hoy no hay precio, queda el último conocido
+      if (p > 0) us[h.ticker] = p;
+    });
+    dropOldManual('STOCK_US', extra);
     const full = usStocks && usAdrs;
     // si falla una de las dos listas, se conservan sus precios previos y la antigüedad anterior
     state.prices.stocks_us = full ? us : { ...state.prices.stocks_us, ...us };
     if (full || !state.prices._tsBy.stocks_us) state.prices._tsBy.stocks_us = now;
   }
+  dropOldManual('CRYPTO', crypto);
   if (ced){ state.prices.cedears = ced; state.prices._tsBy.cedears = now; }
   if (ar){ state.prices.stocks_ar = ar; state.prices._tsBy.stocks_ar = now; }
   const okBy = { crypto: !!crypto, stocks_us: !!us, cedears: !!ced, stocks_ar: !!ar };
@@ -6941,6 +7004,8 @@ function bindEvents(){
         state.listsInit = !!(d.listsInit && (d.platforms || d.sectors));
         migrateLists();
         migratePrices();
+        state.autoPx = (d.autoPx && typeof d.autoPx === 'object') ? d.autoPx : {};
+        migrateHoldings();
         save();
         renderAll();
         UI.done('Backup importado correctamente.');
